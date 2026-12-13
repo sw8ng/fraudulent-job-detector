@@ -49,6 +49,14 @@ def prepare_pdf(path):
         for page in reader.pages:
             text = page.extract_text() or ""
             if not text.strip():
+                # Ignore empty print pages, but do not silently omit image content.
+                contents = page.get_contents()
+                painting_operators = {b'Do', b'INLINE IMAGE', b'sh', b'S', b's', b'f', b'F', b'f*',
+                                      b'B', b'B*', b'b', b'b*', b'Tj', b'TJ', b"'", b'"'}
+                has_drawing = contents is not None and any(
+                    operator in painting_operators for operands, operator in contents.operations)
+                if not page.images and not has_drawing:
+                    continue
                 raise ValueError("A PDF page has no extractable text. Image-only PDFs need OCR; save a text-based PDF instead.")
             links = []
             for reference in page.get("/Annots", []):
@@ -63,7 +71,7 @@ def prepare_pdf(path):
                 text += "\nEmbedded PDF links (page destinations; labels may be unavailable):\n" + "\n".join(links)
             pages.append(text)
         if not pages:
-            raise ValueError("The PDF has no pages.")
+            raise ValueError("The PDF has no extractable text. Image-only PDFs need OCR; save a text-based PDF instead.")
         return "\n\n".join(pages)
     except PdfReadError as error:
         raise ValueError(f"Unable to read PDF: {error}") from error

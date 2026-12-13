@@ -16,12 +16,17 @@ from assess_job import assess_job
 
 
 class DeadlineTests(unittest.TestCase):
+    def setUp(self):
+        browser = patch('compare_models.webbrowser.open', return_value=True)
+        browser.start()
+        self.addCleanup(browser.stop)
+
     job = {'description':'An engineering role.', 'application_url':'https://example.com/apply'}
 
     def test_checkpoint_keeps_content_when_final_model_call_stops(self):
         client = Mock()
         client.chat.side_effect = [SimpleNamespace(done_reason='stop', message=SimpleNamespace(content=json.dumps({
-            'observations':[], 'claims_to_verify':[], 'limitations':[]}))), RuntimeError('Stopped call')]
+            'prediction':'genuine', 'rationale':'Ordinary engineering duties.', 'observations':[], 'claims_to_verify':[], 'limitations':[]}))), RuntimeError('Stopped call')]
         with tempfile.TemporaryDirectory() as folder:
             checkpoint = Path(folder)/'progress.json'
             with self.assertRaisesRegex(RuntimeError,'Stopped call'):
@@ -36,16 +41,16 @@ class DeadlineTests(unittest.TestCase):
         def timeout(command, **kwargs):
             progress_file = Path(command[command.index('--progress-file') + 1])
             progress_file.write_text(json.dumps({'model':'test-model', 'tool_calls':[
-                {'tool':'inspect_application_url','evidence':{'redirect_lookup_success':True,
-                    'final_url':'https://example.com/form','http_status':200,'redirects':[]}}
+                {'tool':'get_company_domain_info','evidence':{'lookup_success':True,
+                    'domain':'example.com','domain_created':'2020-01-01'}}
             ]}), encoding='utf-8')
             raise subprocess.TimeoutExpired(command, kwargs['timeout'])
         with patch('bounded_assessment.subprocess.run', side_effect=timeout) as worker:
             result = run_bounded_assessment(self.job, model='test-model', max_seconds=2)
         self.assertEqual(worker.call_count, 1)
         self.assertEqual(result['execution_status'], 'timed_out')
-        self.assertEqual(result['investigation']['tool_calls'][0]['evidence']['http_status'], 200)
-        self.assertTrue(any(source['type']=='url_inspection' for source in result['evidence_sources']))
+        self.assertEqual(result['investigation']['tool_calls'][0]['evidence']['domain'], 'example.com')
+        self.assertTrue(any(source['type']=='company_domain_registration' for source in result['evidence_sources']))
         self.assertIn('did not finish', result['assessment']['summary'])
 
     def test_real_worker_is_killed_at_deadline_without_running_a_model(self):

@@ -11,11 +11,18 @@ def embedded_font(filename):
     return base64.b64encode(font_path.read_bytes()).decode("ascii")
 
 
-def timing_parts(run, tool_calls, company_search=False):
+def timing_parts(run, tool_calls, company_search=False, *, steps=None, workflow_seconds=None):
     """Order measured calls by selection round; keep unrecorded time explicit."""
     labels = {
         "content_analysis": "Content Analysis",
         "company_selection": "Company Candidate Selection",
+        "careers_link_selection": "Careers Link Selection",
+        "careers_job_comparison": "Careers Job Comparison",
+        "careers_investigation_planning": "Employer Investigation Planning",
+        "company_search": "Company Website Search",
+        "find_company_website": "Company Website Discovery",
+        "company_search_estimated": "Company Website Discovery (Estimated)",
+        "worker_overhead": "Worker / Report Overhead",
         "tool_selection": "Tool Selection",
         "final_assessment": "Final Assessment",
         "summary_correction": "Summary Correction",
@@ -29,9 +36,25 @@ def timing_parts(run, tool_calls, company_search=False):
     calls = []
     used_tools = set()
     selection_round = 0
-    for call in run.get("model_calls", []):
+    model_calls = run.get('model_calls', [])
+    search_added = False
+    for call_index, call in enumerate(model_calls):
         stage = call.get("stage", "model")
         calls.append((stage, call.get("seconds", 0), "Model"))
+        if stage == 'content_analysis' and not search_added:
+            search_steps = [step for step in steps or [] if step.get('stage') == 'company_search']
+            for step in search_steps:
+                calls.append(('company_search', step.get('seconds', 0), 'Search'))
+                search_added = True
+            if not search_added and company_search and call_index + 1 < len(model_calls):
+                following = model_calls[call_index + 1]
+                if isinstance(call.get('started_at'), (int, float)) and isinstance(following.get('started_at'), (int, float)):
+                    # Old reports timed model calls, not the search between them.
+                    # This interval also includes parsing/preparation: never label it exact search time.
+                    gap = following['started_at'] - call['started_at'] - call.get('seconds', 0)
+                    if gap > 0:
+                        calls.append(('company_search_estimated', gap, 'Estimated'))
+                        search_added = True
         if stage != "tool_selection":
             continue
         selection_round += 1
@@ -52,6 +75,10 @@ def timing_parts(run, tool_calls, company_search=False):
     for index, tool in enumerate(tool_calls):
         if index not in used_tools:
             calls.append((tool.get("tool", "tool"), tool.get("seconds", 0), "Tool (order unrecorded)"))
+    if isinstance(workflow_seconds, (int, float)) and 0 <= workflow_seconds <= (run.get('seconds') or 0):
+        overhead = (run.get('seconds') or 0) - workflow_seconds
+        if overhead > 0:
+            calls.append(('worker_overhead', overhead, 'Overhead'))
     remaining = max(0, run.get("seconds") or 0)
     for name, seconds, kind in calls:
         counts[name] = counts.get(name, 0) + 1
@@ -63,8 +90,8 @@ def timing_parts(run, tool_calls, company_search=False):
         remaining = max(0, remaining - measured)
         parts.append({"name": name, "label": label, "seconds": measured})
     if remaining > 0:
-        label = "Unmeasured Time (Position Unrecorded)"
-        if company_search:
+        label = "Unattributed Time"
+        if company_search and not search_added:
             label += " (Includes Company Search)"
         parts.append({"name": "unmeasured", "label": label, "seconds": remaining})
     return parts
@@ -74,6 +101,8 @@ def write_dashboard(experiment, path):
     # Enrich the display from saved reports without changing the experiment JSON.
     saved_runs = experiment.get("runs", [])
     experiment = dict(experiment)
+    binary_mode = str(experiment.get('policy_version', '')).startswith('content-binary-')
+    case_jobs = {case.get('source'): case.get('job', {}) for case in experiment.get('cases', [])}
     experiment["runs"] = []
     for original in saved_runs:
         run = dict(original)
@@ -83,14 +112,23 @@ def write_dashboard(experiment, path):
             try:
                 report = json.loads((path.parent / filename).read_text(encoding="utf-8"))
                 investigation = report.get("investigation", {})
+                run['investigation_actions'] = (investigation.get('employer_association') or {}).get('investigation_actions', [])
                 run['conclusion'] = report.get('conclusion')
+                if binary_mode:
+                    run['classification_reason'] = report.get('assessment', {}).get('summary')
             except (OSError, ValueError):
                 pass
         calls = investigation.get("tool_calls", run.get("tool_calls", []))
+        if binary_mode:
+            run['job_title'] = case_jobs.get(run.get('source'), {}).get('job_title')
         if investigation.get('evidence_reuse'):
             calls = []
             run['evidence_reused'] = True
-        run["timing_parts"] = timing_parts(run, calls, investigation.get("company_lookup") is not None and not investigation.get('evidence_reuse'))
+        performance = investigation.get('performance', {})
+        workflow_seconds = performance.get('total_seconds') if not performance.get('timing_incomplete') else None
+        run["timing_parts"] = timing_parts(run, calls,
+            investigation.get("company_lookup") is not None and not investigation.get('evidence_reuse'),
+            steps=performance.get('steps', run.get('timing_steps', [])), workflow_seconds=workflow_seconds)
         experiment["runs"].append(run)
     data = json.dumps(experiment, ensure_ascii=True).replace("<", "\\u003c")
     template = r'''<!doctype html>
@@ -113,17 +151,20 @@ pre{font:12px 'IBM Plex Mono',monospace;white-space:pre-wrap;overflow-wrap:anywh
 </style>
 <h1>Model Performance Comparison</h1>
 <label>Model <select id="model"><option value="">All models</option></select></label>
+<label id="configuration-filter" hidden>Configuration <select id="configuration"><option value="">All configurations</option></select></label>
 <label>Case <select id="case"><option value="">All cases</option></select></label>
 <p id="overview"></p>
+<section id="warmup-section" hidden><h2>Benchmark Warm-up</h2><table><thead><tr><th>Model</th><th>Status</th><th>Setup Seconds</th><th>Recorded Model Loading</th><th>Input Tokens</th><th>Output Tokens</th><th>Estimated Setup Cost (USD)</th></tr></thead><tbody id="warmups"></tbody></table></section>
 <section><h2>Efficiency Summary</h2><table><thead><tr><th>Model</th><th>Completed / Attempted</th><th>Mean Completed Runtime</th><th>Recorded Input Tokens</th><th>Recorded Output Tokens</th><th>Estimated API Cost (USD)</th></tr></thead><tbody id="efficiency"></tbody></table></section>
-<section><h2>Workflow and Evidence Checks</h2><table><thead><tr><th>Model</th><th>Runs Checked</th><th>Expected Tools Selected</th><th>Useful Tool Selections</th><th>Expected Facts Retained</th><th>Fact-check Coverage</th><th>Known-rule Violations</th><th>Reports Flagged by Rules</th></tr></thead><tbody id="quality"></tbody></table></section>
-<section><h2>Time per Run: Individual Calls</h2><div id="timing-legend" class="legend"></div><div id="bars"></div></section>
-<section><h2>Assessment Results</h2><table><thead><tr><th>Model / case</th><th>Status / risk</th><th>Total seconds</th><th>Tokens/s</th><th>Tools / rejections</th><th>Details</th></tr></thead><tbody id="results"></tbody></table></section>
+<section id="classification-section" hidden><h2>Classification Quality</h2><table><thead><tr><th>Model</th><th>Scored / Planned</th><th>Precision</th><th>Recall</th><th>F1</th><th>Accuracy</th><th>TP</th><th>FP</th><th>TN</th><th>FN</th></tr></thead><tbody id="classification"></tbody></table></section>
+<section><h2>__TIMING_TITLE__</h2><div id="timing-legend" class="legend"></div><div id="bars"></div></section>
+<section><h2>__RESULT_TITLE__</h2><table><thead><tr>__RESULT_HEADERS__</tr></thead><tbody id="results"></tbody></table></section>
 <script id="data" type="application/json">__DATA__</script>
 <script>
 // This page only displays saved JSON. Filters never call a model.
 const experiment = JSON.parse(document.getElementById('data').textContent);
 const runs = experiment.runs;
+const binaryMode = __BINARY_MODE__;
 
 function addElement(tag, text, parent) {
     const item = document.createElement(tag);
@@ -141,8 +182,10 @@ function fillFilter(elementId, field) {
     const seen = new Set();
     for (const run of runs) {
         const value = run[field];
+        if (value === undefined || value === null) continue;
         if (!seen.has(value)) {
-            const option = addElement('option', value, select);
+            const text = field === 'configuration' ? (value === 'content_only' ? 'Content Only' : 'Full Agent') : value;
+            const option = addElement('option', text, select);
             option.value = value;
             seen.add(value);
         }
@@ -152,13 +195,15 @@ function fillFilter(elementId, field) {
 
 function displayValue(value) {
     if (value === undefined || value === null) {
-        return '?';
+        return 'N/A';
     }
     return String(value);
 }
 
 const colors = {
+        find_company_website: '#49c5d6', company_search: '#49c5d6', company_search_estimated: '#49c5d6', worker_overhead: '#b6a294',
         content_analysis: '#62a8ff', company_selection: '#49c5d6',
+        careers_investigation_planning: '#f4cf6c', careers_link_selection: '#d4a0ff', careers_job_comparison: '#eab676',
         tool_selection: '#ab96ff', final_assessment: '#7ee2a8',
         summary_correction: '#ef91cb', inspect_application_url: '#f1b65b',
         check_employer_association: '#ff885e', collect_application_page: '#e5df70',
@@ -186,7 +231,7 @@ function drawLegend(selected) {
 function drawTiming(run, maximum, container) {
     const row = addElement('div', undefined, container);
     row.className = 'bar-row';
-    let label = run.model + ' | ' + run.case + ' | ' + run.seconds + 's | ' + run.status;
+    let label = (run.comparison_group || run.model) + ' | ' + run.case + ' | ' + run.seconds + 's | ' + run.status;
     if (run.reused) {
         label += ' (saved measurement)';
     }
@@ -223,7 +268,9 @@ function addResultRow(run, table) {
     if (run.tool_rejections !== undefined) {
         rejections = run.tool_rejections;
     }
-    addElement('td', run.model + ' | ' + run.case + ' (repeat ' + run.repetition + ')', row);
+    const repeat = experiment.repeats > 1 ? ' (repeat ' + run.repetition + ')' : '';
+    const nameCell = addElement('td', (run.comparison_group || run.model) + ' | ' + run.case + repeat, row);
+    if (binaryMode && run.job_title) addElement('div', run.job_title, nameCell);
     const statusCell = addElement('td', undefined, row);
     const statusLabel = addElement('span', status, statusCell);
     if (run.status === 'completed') {
@@ -235,27 +282,34 @@ function addResultRow(run, table) {
     } else if (run.status === 'not_run') {
         statusLabel.className = 'status-not-run';
     }
-    const riskLabel = addElement('span', displayValue(run.risk), statusCell);
-    if (run.conclusion) {
+    const predictionCell = binaryMode ? addElement('td', undefined, row) : statusCell;
+    const riskLabel = addElement('span', displayValue(binaryMode ? run.classification?.prediction : run.risk), predictionCell);
+    if (binaryMode) {
+        addElement('td', displayValue(run.classification?.expected), row);
+        const correct = run.classification?.correct;
+        const match = addElement('td', correct === true ? 'Correct' : correct === false ? 'Incorrect' : 'Not scored', row);
+        if (correct === false) match.className = 'failed';
+    }
+    if (!binaryMode && run.conclusion) {
         addElement('div', 'Posting: ' + run.conclusion.posting_match.status.replaceAll('_', ' '), statusCell);
         addElement('div', 'Availability: ' + run.conclusion.availability.status.replaceAll('_', ' '), statusCell);
     }
     if (run.evidence_reused) addElement('div', 'Saved evidence; final generation only', statusCell);
     riskLabel.className = 'risk';
-    if (run.risk === 'low') {
+    if (run.risk === 'genuine' || run.risk === 'low') {
         riskLabel.classList.add('risk-low');
     } else if (run.risk === 'medium') {
         riskLabel.classList.add('risk-medium');
-    } else if (run.risk === 'high') {
+    } else if (run.risk === 'fraudulent' || run.risk === 'high') {
         riskLabel.classList.add('risk-high');
     } else {
         riskLabel.classList.add('risk-unknown');
     }
     const values = [
         run.seconds === null ? 'Not run' : run.seconds,
-        displayValue(run.tokens_per_second),
-        tools + ' / ' + rejections
+        displayValue(run.tokens_per_second)
     ];
+    values.push(tools + ' / ' + rejections);
     for (const value of values) {
         addElement('td', String(value), row);
     }
@@ -269,11 +323,26 @@ function addResultRow(run, table) {
     expandedRow.id = 'assessment-details-' + table.children.length;
     details.setAttribute('aria-controls', expandedRow.id);
     const expandedCell = addElement('td', undefined, expandedRow);
-    expandedCell.colSpan = 6;
+    expandedCell.colSpan = binaryMode ? 9 : 6;
     expandedCell.className = 'expanded-cell';
     const panel = addElement('div', undefined, expandedCell);
     panel.className = 'expanded-panel';
-    addElement('h3', run.model + ' | ' + run.case, panel);
+    addElement('h3', (run.comparison_group || run.model) + ' | ' + run.case, panel);
+    if (binaryMode && run.classification_reason) addElement('p', run.classification_reason, panel);
+    if (run.investigation_actions && run.investigation_actions.length) {
+        const actionsPanel = addElement('details', undefined, panel);
+        addElement('summary', 'Employer Investigation Actions', actionsPanel);
+        const actionsList = addElement('ol', undefined, actionsPanel);
+        for (const action of run.investigation_actions) {
+            const name = action.action.charAt(0).toUpperCase() + action.action.slice(1);
+            let text = name + (action.selection ? ' (' + action.selection + ')' : '');
+            const target = action.query || action.url || action.reason;
+            if (target) text += ': ' + target;
+            if (action.results_returned !== undefined) text += ' — ' + action.results_returned + ' results';
+            else if (action.status) text += ' — ' + action.status;
+            addElement('li', text, actionsList);
+        }
+    }
     if (run.report) {
         const link = addElement('a', 'Full saved assessment', panel);
         link.href = run.report;
@@ -284,10 +353,18 @@ function addResultRow(run, table) {
         summary_review: run.summary_review,
         conclusion: run.conclusion,
         model_calls: run.model_calls,
-        quality: run.quality
+        timing_parts: run.timing_parts,
+        classification: run.classification,
+        warmup_status: run.warmup_status || 'Not recorded (historical run)',
+        warmup_index: run.warmup_index,
     };
     const text = JSON.stringify(recordedDetails, null, 2);
-    const content = addElement('pre', text, panel);
+    let technicalPanel = panel;
+    if (binaryMode) {
+        technicalPanel = addElement('details', undefined, panel);
+        addElement('summary', 'Execution Details', technicalPanel);
+    }
+    const content = addElement('pre', text, technicalPanel);
     content.className = 'expanded-content';
     if (text.length > 1800) {
         content.classList.add('two-columns');
@@ -303,13 +380,31 @@ function fraction(numerator, denominator) {
 }
 
 function drawSummaries(selected) {
+    const setupTable = document.getElementById('warmups');
+    setupTable.replaceChildren();
+    const selectedModels = new Set(selected.map(run => run.model));
+    const setups = (experiment.warmups || []).filter(setup => selectedModels.has(setup.model));
+    document.getElementById('warmup-section').hidden = setups.length === 0;
+    for (const setup of setups) {
+        const calls = setup.model_calls || [];
+        function setupSum(field, divisor = 1) {
+            return calls.length && calls.every(call => Number.isFinite(call[field])) ?
+                calls.reduce((sum, call) => sum + call[field], 0) / divisor : 'N/A';
+        }
+        const row = addElement('tr', undefined, setupTable);
+        for (const value of [setup.model, setup.status, setup.seconds, setupSum('load_duration', 1e9),
+            setupSum('prompt_eval_count'), setupSum('eval_count'), setupSum('estimated_api_cost_usd')]) {
+            addElement('td', String(value), row);
+        }
+    }
     const efficiency = document.getElementById('efficiency');
-    const qualityTable = document.getElementById('quality');
     efficiency.replaceChildren();
-    qualityTable.replaceChildren();
-    const models = [...new Set(selected.map(run => run.model))];
+    const classificationTable = document.getElementById('classification');
+    classificationTable.replaceChildren();
+    document.getElementById('classification-section').hidden = !selected.some(run => run.classification);
+    const models = [...new Set(selected.map(run => run.comparison_group || run.model))];
     for (const model of models) {
-        const rows = selected.filter(run => run.model === model);
+        const rows = selected.filter(run => (run.comparison_group || run.model) === model);
         const attempted = rows.filter(run => run.status !== 'not_run');
         const completed = rows.filter(run => run.status === 'completed');
         const durations = completed.filter(run => typeof run.seconds === 'number');
@@ -324,29 +419,29 @@ function drawSummaries(selected) {
         const estimatedCost = attempted.length && attempted.every(run => Number.isFinite(run.estimated_api_cost_usd)) ?
             attempted.reduce((sum, run) => sum + run.estimated_api_cost_usd, 0).toFixed(4) : (localOnly ? '— (local)' : 'Unavailable');
         for (const value of [model, fraction(completed.length, attempted.length), mean, input, output, estimatedCost]) addElement('td', String(value), efficiencyRow);
-        const evaluated = rows.filter(run => run.quality && run.quality.status === 'evaluated');
-        function pooled(field) {
-            let numerator = 0, denominator = 0;
-            for (const run of evaluated) {
-                const metric = run.quality[field];
-                if (metric) { numerator += metric.numerator; denominator += metric.denominator; }
+        const classified = rows.filter(run => run.classification && run.classification.expected);
+        if (classified.length) {
+            let tp = 0, fp = 0, tn = 0, fn = 0;
+            for (const run of classified) {
+                const c = run.classification;
+                if (!c.prediction) continue;
+                if (c.prediction === 'fraudulent') { if (c.expected === 'fraudulent') tp++; else fp++; }
+                else { if (c.expected === 'fraudulent') fn++; else tn++; }
             }
-            return fraction(numerator, denominator);
+            const n = tp + fp + tn + fn;
+            const classificationRow = addElement('tr', undefined, classificationTable);
+            for (const value of [model, n + '/' + classified.length, fraction(tp, tp + fp), fraction(tp, tp + fn),
+                fraction(2 * tp, 2 * tp + fp + fn), fraction(tp + tn, classified.length), tp, fp, tn, fn]) {
+                addElement('td', String(value), classificationRow);
+            }
         }
-        const findingCoverage = evaluated.filter(run => run.quality.finding_recall && run.quality.finding_recall.denominator > 0).length;
-        const claimRuns = evaluated.filter(run => run.quality.unsupported_claims && Number.isFinite(run.quality.unsupported_claims.count));
-        const violations = claimRuns.reduce((sum, run) => sum + run.quality.unsupported_claims.count, 0);
-        const flagged = claimRuns.filter(run => run.quality.unsupported_claims.count > 0).length;
-        const qualityRow = addElement('tr', undefined, qualityTable);
-        for (const value of [model, evaluated.length + '/' + rows.length, pooled('tool_recall'), pooled('tool_precision'),
-            pooled('finding_recall'), findingCoverage + '/' + evaluated.length, claimRuns.length ? violations : 'N/A', fraction(flagged, claimRuns.length)]) {
-            addElement('td', String(value), qualityRow);
-        }
+
     }
 }
 
 function render() {
     const chosenModel = document.getElementById('model').value;
+    const chosenConfiguration = document.getElementById('configuration').value;
     const chosenCase = document.getElementById('case').value;
     const selected = [];
     let completed = 0;
@@ -357,6 +452,9 @@ function render() {
     let maximum = 1;
     for (const run of runs) {
         if (chosenModel && run.model !== chosenModel) {
+            continue;
+        }
+        if (chosenConfiguration && (run.configuration || 'full_agent') !== chosenConfiguration) {
             continue;
         }
         if (chosenCase && run.case !== chosenCase) {
@@ -394,9 +492,17 @@ function render() {
 }
 
 fillFilter('model', 'model');
+fillFilter('configuration', 'configuration');
+document.getElementById('configuration-filter').hidden = !runs.some(run => run.configuration === 'content_only');
 fillFilter('case', 'case');
 render();
 </script></html>'''
+    headers = ['Model / Posting', 'Status', 'Prediction', 'Expected Label', 'Match', 'Runtime (s)', 'Tokens/s', 'Tools / rejections', 'Details'] if binary_mode else [
+        'Model / case', 'Status / risk', 'Total seconds', 'Tokens/s', 'Tools / rejections', 'Details']
+    template = template.replace('__BINARY_MODE__', 'true' if binary_mode else 'false')
+    template = template.replace('__RESULT_HEADERS__', ''.join('<th>' + header + '</th>' for header in headers))
+    template = template.replace('__RESULT_TITLE__', 'Classification Results' if binary_mode else 'Assessment Results')
+    template = template.replace('__TIMING_TITLE__', 'Time per Posting' if binary_mode else 'Time per Run: Individual Calls')
     template = template.replace("__FONT_REGULAR__", embedded_font("IBMPlexMono-Regular.woff2"))
     template = template.replace("__FONT_BOLD__", embedded_font("IBMPlexMono-SemiBold.woff2"))
     path.write_text(template.replace("__DATA__", data), encoding="utf-8")

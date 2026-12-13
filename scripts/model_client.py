@@ -5,6 +5,10 @@ import time
 import os
 
 
+# Keep local assessment stages on one runner configuration, including warm-up.
+ASSESSMENT_CONTEXT = 32768
+
+
 def provider_for_model(model):
     if ':' not in model and model.startswith('claude-'):
         return 'anthropic'

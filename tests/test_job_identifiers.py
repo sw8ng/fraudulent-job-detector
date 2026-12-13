@@ -6,7 +6,7 @@ from unittest.mock import patch
 import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from job_evidence import posting_identifiers, identifier_match, page_details
+from job_evidence import posting_identifiers, identifier_match
 from check_employer_association import check_employer_association
 
 
@@ -39,21 +39,7 @@ class IdentifierTests(unittest.TestCase):
             self.assertEqual(result['status'], 'not_established')
             self.assertFalse(result['affects_risk_when_missing'])
 
-    def test_id_alone_does_not_override_wrong_title(self):
-        result = page_details({'extraction_success':True, 'final_url':'https://careers.example.com/job/R0123',
-            'text':'A readable page about an unrelated opening.', 'job_postings':[
-                {'identifier':'R0123','title':'Accountant','description':'Work on accounts. '*20}]},
-            {'job_title':'Engineer', 'description':'Job ID: R0123'})
-        self.assertFalse(result['job_match'])
 
-    def test_id_from_other_job_on_same_page_does_not_support_match(self):
-        result = page_details({'extraction_success':True, 'final_url':'https://example.com/careers',
-            'text':'Multiple openings', 'job_postings':[
-                {'identifier':'R0123','title':'Accountant','description':'Accounts '*20},
-                {'identifier':'R9999','title':'Engineer','description':'Build services '*20}]},
-            {'job_title':'Engineer','description':'Job ID: R0123'})
-        self.assertTrue(result['job_match'])
-        self.assertEqual(result['identifier_check']['status'], 'not_established')
 
     def test_company_match_records_id_and_search_uses_id_within_budget(self):
         queries = []

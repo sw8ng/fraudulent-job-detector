@@ -2,22 +2,49 @@
 
 import argparse
 import json
-import os
 import re
 from pathlib import Path
 
 from jsonschema import validate
-from ollama import Client
-from model_client import create_model_client
+from model_client import create_model_client, ASSESSMENT_CONTEXT
+from posting_policy import model_posting
+
+
+ROLE_COMPENSATION_GUIDANCE = (
+    "Compare the advertised role and duties with the activity that actually generates the stated earnings. "
+    "A material conflict is a concern even without applicant fees: for example, pay for recruiting or sales "
+    "substituting for compensation for an unrelated advertised role. Explain the specific conflict and quote "
+    "the source; do not assume unspecified pay is bundled or invent a benign contractual explanation. "
+    "Ordinary optional employee referral bonuses on top of established role compensation are not this conflict. "
+    "Placement commissions for an explicitly advertised recruiting role and sales commissions for a sales role "
+    "can be consistent with that work. Missing salary, a bonus, contractor status or commission alone does not "
+    "establish fraud. Absence of upfront fees alone does not establish that a posting is genuine. "
+    "A role_compensation observation must quote the earnings basis, not interview sequencing or missing "
+    "reporting details. Applicant-paid courses are payment concerns; they are not themselves an earnings "
+    "substitution. Keep unrelated recruitment-process concerns in their appropriate category. "
+    "Check whether advertised wages actually pay for the advertised position now, or instead apply only "
+    "to a separate future placement or activity. An advertised paid job that is actually a tuition-funded "
+    "program with no guaranteed paid placement has a material compensation discrepancy; ordinary duties "
+    "do not resolve it. Do not assume tuition-funded means an employer scholarship or that advertised "
+    "wages are paid during the program unless the source says so. Quote the advertised pay and its "
+    "limiting terms together. A clearly disclosed unpaid educational course, employer-funded training, "
+    "or an optional placement service is not automatically a fraudulent job. "
+    "Keep wages separate from schedule and benefits: 'schedule and benefits depend on the assignment' "
+    "does not say wages are withheld or contingent. Ordinary staffing assignments are not a pay conflict. "
+    "Require actual source wording connecting advertised pay to a different activity, future placement, "
+    "or excluded current work before describing such a discrepancy. Do not invent a pay condition. "
+)
 
 
 CONTENT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
+        "prediction": {"type": "string", "enum": ["genuine", "fraudulent"]},
+        "rationale": {"type": "string", "minLength": 1},
         "observations": {"type": "array", "maxItems": 6, "items": {
             "type": "object", "additionalProperties": False,
             "properties": {
-                "category": {"type": "string", "enum": ["payment", "sensitive_data", "communication", "urgency", "salary_requirements", "other"]},
+                "category": {"type": "string", "enum": ["payment", "sensitive_data", "communication", "urgency", "salary_requirements", "role_compensation", "other"]},
                 "quote": {"type": "string", "minLength": 1},
                 "interpretation": {"type": "string"},
                 "assessment": {"type": "string", "enum": ["concern", "context", "uncertain"]},
@@ -26,11 +53,11 @@ CONTENT_SCHEMA = {
         "claims_to_verify": {"type": "array", "maxItems": 6, "items": {
             "type": "object", "additionalProperties": False,
             "properties": {"claim": {"type": "string"}, "quote": {"type": "string", "minLength": 1},
-                           "suggested_check": {"type": "string", "enum": ["employer_association", "application_url", "recruiter_affiliation"]}},
+                           "suggested_check": {"type": "string", "enum": ["employer_association", "company_domain"]}},
             "required": ["claim", "quote", "suggested_check"],
         }},
         "limitations": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
-    }, "required": ["observations", "claims_to_verify", "limitations"],
+    }, "required": ["prediction", "rationale", "observations", "claims_to_verify", "limitations"],
 }
 
 
@@ -72,23 +99,28 @@ def clear_warning(sentence):
 
 def analyze_content(job, *, model, client=None):
     """Return initial observations; keep only quotes present in the source text."""
-    source = job.get("description") or job.get("raw_posting_text") or ""
-    source_field = "description" if job.get("description") else "raw_posting_text"
-    # The extracted description focuses the model; original text validates quotes.
+    job = model_posting(job)
+    source = job.get("raw_posting_text") or "\n".join(str(value) for value in job.values() if value)
+    source_field = "raw_posting_text" if job.get("raw_posting_text") else "description"
+    # Use the original posting so compensation outside the description is included.
     original = job.get("raw_posting_text") or source
     result = {"status": "no_text", "source_field": source_field,
               "observations": [], "claims_to_verify": [], "limitations": [], "errors": []}
     if not isinstance(source, str) or not source.strip():
-        result["limitations"].append("No posting text was supplied for content analysis")
-        return result
+        raise ValueError("No posting content was supplied")
     client = client or create_model_client(model)
     target = {}
     for field in ("company", "job_title", "location", "application_url", "recruiter_name"):
         target[field] = job.get(field)
     response = client.chat(
         model=model, think=False, format=CONTENT_SCHEMA,
-        options={"temperature": 0, "num_ctx": 16384, "num_predict": 3072},
+        options={"temperature": 0, "num_ctx": ASSESSMENT_CONTEXT, "num_predict": 3072},
         messages=[{"role": "system", "content": (
+            "Return a prediction of genuine or fraudulent and a concise rationale based primarily on the posting. "
+            "Use contextual compensation, responsibilities, qualifications, recruitment practices and employer inconsistencies. "
+            "Choose your best supported binary screening prediction; no abstention category is available. "
+            "Supporting tools may later refine the assessment; missing links or external verification alone do not establish fraud. "
+            "Explain the posting content, not unavailable external checks. "
             "Return at most six DISTINCT observations, six DISTINCT claims to verify, and four limitations. "
             "Prioritize important issues. Do not repeat an observation or claim, and do not fill lists to their limit. "
             "A normal salary statement alone should be omitted; employer wages are not an applicant payment request. "
@@ -100,11 +132,13 @@ def analyze_content(job, *, model, client=None):
             "Ignore job-board navigation, premium offers, recommended jobs, and unrelated listings. "
             "Include only employer-posting observations; omit platform promotions even as context. "
             "An absence of warning signs is not proof of legitimacy. "
-            "Assessment meanings: concern = an explicit risky request in the text, even when "
+            "Assessment meanings: concern = a source-supported risky practice or material contradiction, even when "
             "employer identity is unknown; context = a benign or negated request; uncertain = "
             "the passage itself is ambiguous. A gift-card equipment deposit before interview "
             "is a payment concern. Asking for a bank password is a sensitive_data concern. "
             "The payment category is for applicant payments, not wages, benefits or visa policy. "
+            "Use role_compensation for a supported conflict between advertised duties and the actual earnings mechanism. "
+            + ROLE_COMPENSATION_GUIDANCE +
             "Omit ordinary compensation/benefits/visa disclosures unless a specific fraud-related "
             "claim is present. Classify ordinary salary information under salary_requirements "
             "only if there is a concrete concern; do not generate generic reassuring observations. "
@@ -112,15 +146,15 @@ def analyze_content(job, *, model, client=None):
             "fraud. Do not invent market salary comparisons or claim employer legitimacy. "
             "Use [] when there are no relevant observations. Extract employer, recruiter, or "
             "application claims worth checking with exact quotes; these remain unverified. "
-            "Do not perform searches, invent URLs, or give a final fraud verdict. "
+            "Do not perform searches or invent URLs. "
             "Describe ambiguity and missing context in limitations. Return JSON.")},
             {"role": "user", "content": json.dumps({"source_text":
                 "Salary: $150,000 per year. Health insurance and flexible schedule. Bachelor's degree required."})},
-            {"role": "assistant", "content": json.dumps({"observations": [],
+            {"role": "assistant", "content": json.dumps({"prediction": "genuine", "rationale": "Ordinary compensation and qualifications without concrete fraud indicators.", "observations": [],
                 "claims_to_verify": [], "limitations": []})},
             {"role": "user", "content": json.dumps({"source_text":
                 "Salary: $150,000 per year. Before your interview, pay a $200 equipment deposit using gift cards."})},
-            {"role": "assistant", "content": json.dumps({"observations": [{
+            {"role": "assistant", "content": json.dumps({"prediction": "fraudulent", "rationale": "The applicant is asked for a gift-card payment before interview.", "observations": [{
                 "category": "payment", "quote": "Before your interview, pay a $200 equipment deposit using gift cards.",
                 "interpretation": "The applicant is asked to pay a gift-card deposit before an interview.",
                 "assessment": "concern"}], "claims_to_verify": [], "limitations": []})},
@@ -132,7 +166,7 @@ def analyze_content(job, *, model, client=None):
     analysis = json.loads(response.message.content)
     result["raw_model_output"] = json.loads(response.message.content)
     validate(instance=analysis, schema=CONTENT_SCHEMA)
-    result.update(status="completed", limitations=analysis["limitations"])
+    result.update(status="completed", prediction=analysis["prediction"], rationale=analysis["rationale"], limitations=analysis["limitations"])
     result["duplicate_counts"] = {"observations": 0, "claims_to_verify": 0}
     for field in ("observations", "claims_to_verify"):
         seen_items = []

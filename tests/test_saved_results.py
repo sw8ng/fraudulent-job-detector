@@ -11,12 +11,16 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from assessment_report import build_report
+from posting_policy import POLICY_VERSION
 from saved_results import matching_report, posting_fingerprint
 from compare_models import evaluation_cases, find_saved_run, main
 
 
 class SavedResultsTests(unittest.TestCase):
     def setUp(self):
+        browser = patch('compare_models.webbrowser.open', return_value=True)
+        browser.start()
+        self.addCleanup(browser.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.folder = Path(self.temporary.name)
@@ -25,7 +29,7 @@ class SavedResultsTests(unittest.TestCase):
         self.input_path.write_text(json.dumps(self.job), encoding="utf-8")
         self.report_path = self.folder / "report-001.json"
         report = build_report(self.job, {"risk_level": "insufficient evidence", "explanation": "Limited evidence."}, {
-            "model": "test-model", "input_fingerprint": posting_fingerprint(self.job)})
+            "model": "test-model", "policy_version": POLICY_VERSION, "input_fingerprint": posting_fingerprint(self.job)})
         self.report_path.write_text(json.dumps(report), encoding="utf-8")
         self.case = evaluation_cases([self.input_path])[0]
         self.previous = {
@@ -113,7 +117,7 @@ class SavedResultsTests(unittest.TestCase):
         old_report = self.report_path.read_text()
         fresh = dict(self.previous["runs"][0])
         fresh["reused"] = False
-        with patch.object(sys, "argv", argv), patch("compare_models.Client") as client, patch("compare_models.run_case", return_value=fresh) as runner:
+        with patch.object(sys, "argv", argv), patch("compare_models.Client") as client, patch("compare_models.run_case", return_value=fresh) as runner, patch("compare_models.run_warmup", return_value={"model": "test-model", "status": "completed", "seconds": 0, "model_calls": []}):
             client.return_value.list.return_value = SimpleNamespace(models=[SimpleNamespace(model="test-model")])
             main()
         runner.assert_called_once()

@@ -4,23 +4,12 @@ from urllib.parse import urlsplit, urljoin
 from urllib.robotparser import RobotFileParser
 
 
-def shelved_wrapper(url):
-    parsed = urlsplit(url)
-    host = (parsed.hostname or '').lower()
-    path = parsed.path.rstrip('/').lower()
-    return ((host == 'indeed.com' or host.endswith('.indeed.com'))
-            and path in ('/onboarding', '/auth', '/thirdpartysignin')) or (
-        (host == 'ziprecruiter.com' or host.endswith('.ziprecruiter.com'))
-        and path == '/job-redirect')
 
 
-def skipped_access():
-    return {'status': 'skipped', 'reason': 'unsupported_apply_wrapper',
-            'access_status': 'unavailable', 'assessment_impact': 'none'}
 
 
 def validate_public_url(url):
-    from inspect_application_url import validate_public_url as validate
+    from url_utils import validate_public_url as validate
     validate(url)
 
 

@@ -1,10 +1,12 @@
-﻿"""Compare only the supplied postings and reuse matching completed assessments."""
+"""Compare only the supplied postings and reuse matching completed assessments."""
 
 import argparse
 import json
 import os
 import shutil
+import webbrowser
 import time
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -12,8 +14,10 @@ from ollama import Client
 from bounded_assessment import run_bounded_assessment
 from performance_view import write_dashboard
 from saved_results import posting_fingerprint, read_report
-from quality_evaluation import attach_quality, load_ground_truth
+from quality_evaluation import attach_classification
+from posting_policy import POLICY_VERSION, reference_label
 from model_client import provider_for_model
+from benchmark_warmup import run_warmup
 
 
 def preflight_claude_model(model):
@@ -61,11 +65,13 @@ def evaluation_cases(inputs):
             "job": job,
             "input_fingerprint": posting_fingerprint(job),
         }
+        case["reference_label"] = reference_label(job, path.name)
+        case['label_source'] = 'User-supplied filename prefix' if case['reference_label'] else None
         cases.append(case)
     return cases
 
 
-def find_saved_run(previous, case, model, repetition, folder):
+def find_saved_run(previous, case, model, repetition, folder, configuration='full_agent'):
     """The saved input snapshot and model must match, and the report must still exist."""
     old_case = None
     for candidate in previous.get("cases", []):
@@ -75,12 +81,16 @@ def find_saved_run(previous, case, model, repetition, folder):
         if str(Path(old_source).resolve()) == case["source"] and candidate.get("job") == case["job"]:
             old_case = candidate
             break
+    if old_case is not None and old_case.get("kind", "saved_posting") != case.get("kind", "saved_posting"):
+        return None
     if old_case is None:
         return None
 
     # New rows have source paths. Older experiments used case names instead.
     for row in reversed(previous.get("runs", [])):
         if row.get("model") != model or row.get("repetition") != repetition:
+            continue
+        if row.get('configuration', 'full_agent') != configuration:
             continue
         if row.get("status") not in ("completed", "timed_out"):
             continue
@@ -105,7 +115,11 @@ def find_saved_run(previous, case, model, repetition, folder):
         if report_path.parent != folder.resolve():
             continue
         report = read_report(report_path, model)
+        if report is not None and report["investigation"].get("policy_version") != POLICY_VERSION:
+            continue
         if report is None:
+            continue
+        if report['investigation'].get('configuration', 'full_agent') != configuration:
             continue
         fingerprint = report["investigation"].get("input_fingerprint")
         if fingerprint is not None and fingerprint != case["input_fingerprint"]:
@@ -142,7 +156,7 @@ def add_report_metrics(row, report):
         row["tool_seconds"] += call.get("seconds", 0)
         if "error" in call["evidence"]:
             row["tool_rejections"] += 1
-    row["risk"] = report["assessment"]["risk_level"]
+    row["risk"] = report["assessment"].get("prediction")
     row["summary_review"] = investigation["summary_review"]["status"]
     row['conclusion'] = report.get('conclusion')
     if investigation.get('evidence_reuse'):
@@ -151,7 +165,7 @@ def add_report_metrics(row, report):
         row['tool_seconds'] = 0
 
 
-def run_case(case, model, repetition, folder, index, max_seconds=300, saved_investigation=None):
+def run_case(case, model, repetition, folder, index, max_seconds=300, configuration='full_agent'):
     """Run one missing assessment. A failed run is saved as a failure, never as reusable work."""
     calls = []
     row = {
@@ -161,13 +175,17 @@ def run_case(case, model, repetition, folder, index, max_seconds=300, saved_inve
     }
     started = time.perf_counter()
     try:
-        if saved_investigation is None:
-            report = run_bounded_assessment(case["job"], model=model, max_seconds=max_seconds)
-        else:
-            report = run_bounded_assessment(case['job'], model=model, max_seconds=max_seconds,
-                                            saved_investigation=saved_investigation)
+        options = {} if configuration == 'full_agent' else {'configuration': configuration}
+        report = run_bounded_assessment(case["job"], model=model, max_seconds=max_seconds, **options)
+        # Apply evaluation labels only after inference has returned.
+        expected = case.get('reference_label')
+        if 'evaluation' in report:
+            report['evaluation'].update(reference_label=expected, label_source=case.get('label_source'),
+                correct=report['assessment'].get('prediction') == expected if expected and report['assessment'].get('prediction') else None)
         performance = report["investigation"].get("performance", {})
         calls = performance.get("model_calls", [])
+        row['timing_steps'] = performance.get('steps', [])
+        row['workflow_seconds'] = performance.get('total_seconds')
         # Keep old report files even when --force requests a fresh measurement.
         filename = f"report-{index:03d}.json"
         while (folder / filename).exists():
@@ -205,6 +223,7 @@ def run_case(case, model, repetition, folder, index, max_seconds=300, saved_inve
 
 def save_experiment(experiment, folder):
     """Update the visible results after each case, including failures and reused reports."""
+    attach_classification(experiment, folder)
     text = json.dumps(experiment, indent=2, ensure_ascii=False)
     temporary_path = folder / "comparison.json.tmp"
     temporary_path.write_text(text, encoding="utf-8")
@@ -212,14 +231,13 @@ def save_experiment(experiment, folder):
     write_dashboard(experiment, folder / "comparison.html")
 
 
-def evaluate_saved(comparison, ground_truth_dir, output):
+def evaluate_saved(comparison, output):
     """Create another version of the same comparison, without model/network work."""
     comparison, output = Path(comparison), Path(output)
     if output.exists():
         raise ValueError("Choose a new output folder; existing comparisons are preserved")
     experiment = json.loads(comparison.read_text(encoding="utf-8"))
-    truths = load_ground_truth(ground_truth_dir)
-    evaluated = attach_quality(experiment, comparison.parent, truths)
+    evaluated = attach_classification(experiment, comparison.parent)
     output.mkdir(parents=True)
     for row in experiment["runs"]:
         filename = row.get("report")
@@ -233,107 +251,49 @@ def evaluate_saved(comparison, ground_truth_dir, output):
     return evaluated
 
 
-def reassess_comparison(comparison, output, *, models=None, ground_truth_dir=None,
-                        max_seconds=300, max_total_seconds=600):
-    """Reuse exact per-run tool evidence, measuring only new final generation."""
-    started = time.perf_counter()
-    if max_seconds <= 0 or max_total_seconds <= 0:
-        raise ValueError('Time limits must be positive')
-    comparison, output = Path(comparison), Path(output)
-    if output.exists():
-        raise ValueError('Choose a new output folder; original results are preserved')
-    previous = json.loads(comparison.read_text(encoding='utf-8'))
-    truths = load_ground_truth(ground_truth_dir) if ground_truth_dir else None
-    selected = models or previous['models']
-    if any(model not in previous['models'] for model in selected):
-        raise ValueError('Replay models must occur in the saved comparison; evidence stays bound to its original run')
-    cases = {case['source']: case for case in previous['cases']}
-    plan = []
-    for old in previous['runs']:
-        if old['model'] not in selected:
-            continue
-        filename = old.get('report')
-        if not filename or Path(filename).name != filename:
-            raise ValueError('Replay requires a local report filename for every source attempt')
-        report = json.loads((comparison.parent / filename).read_text(encoding='utf-8'))
-        case = cases[old['source']]
-        if report['investigation'].get('input_fingerprint') != posting_fingerprint(case['job']) or report['investigation']['model'] != old['model']:
-            raise ValueError('Saved evidence input/model mismatch')
-        plan.append((old, case, report))
-    experiment = {'models': selected, 'repeats': previous.get('repeats', 1),
-        'cases': deepcopy(previous['cases']), 'runs': [], 'mode': 'saved_evidence_reassessment',
-        'source_comparison': str(comparison.resolve()),
-        'note': 'Final generation only on each original run\'s recorded evidence. No new extraction, search, or verification tools. Timings measure final generation, not full assessment speed. Original incomplete attempts are preserved without retry.',
-        'limits': {'assessment_seconds': max_seconds, 'batch_seconds': max_total_seconds}}
-    output.mkdir(parents=True)
-    for index, (old, case, report) in enumerate(plan, 1):
-        if old['status'] != 'completed':
-            row = dict(old, reused=True, preserved_incomplete=True)
-            row['report'] = f'preserved-{index:03d}.json'
-            shutil.copy2(comparison.parent / old['report'], output / row['report'])
-        elif max_total_seconds - (time.perf_counter() - started) < max_seconds:
-            row = {'case': old['case'], 'source': old['source'], 'model': old['model'],
-                   'repetition': old['repetition'], 'status': 'not_run', 'seconds': None,
-                   'error': 'Full final-generation allowance does not fit remaining batch budget'}
-        else:
-            print('Reassessing saved evidence: ' + old['model'] + ': ' + old['case'], flush=True)
-            row = run_case(case, old['model'], old['repetition'], output, index,
-                           max_seconds=max_seconds, saved_investigation=report['investigation'])
-            row['source_report'] = str((comparison.parent / old['report']).resolve())
-            print('  ' + row['status'] + ' in ' + str(row['seconds']) + 's', flush=True)
-        experiment['runs'].append(row)
-        if truths:
-            experiment = attach_quality(experiment, output, truths)
-        save_experiment(experiment, output)
-    return experiment
+
+
+def open_results(folder, no_open=False):
+    """Open the finished dashboard once, including runs using saved results."""
+    visual = Path(folder) / 'comparison.html'
+    print('Results: ' + str(visual), flush=True)
+    if not no_open and visual.is_file():
+        webbrowser.open(visual.resolve().as_uri())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--models", nargs="+", help="Ollama tags and/or Claude/GPT API model IDs")
+    parser.add_argument('--configurations', nargs='+', choices=['full_agent', 'content_only'],
+                        default=['full_agent'], help='Compare tool-enabled and/or content-only assessments')
     input_options = parser.add_mutually_exclusive_group()
     input_options.add_argument("--inputs", nargs="+", type=Path, help="Assess these extracted posting JSON files")
     input_options.add_argument("--input-dir", type=Path, help="Assess every JSON file directly in this extracted-output folder")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True, help="Results folder; matching completed results are reused")
     parser.add_argument("--force", action="store_true", help="Run fresh assessments instead of reusing completed ones")
+    parser.add_argument('--warmup-seconds', type=float, default=120, help='Hard warm-up deadline (default: 120 seconds)')
     parser.add_argument("--max-seconds", type=float, default=300, help="Hard limit per assessment (default: 300 seconds)")
     parser.add_argument("--max-total-seconds", type=float, default=600, help="Stop starting work after this batch budget (default: 600 seconds)")
-    parser.add_argument("--ground-truth-dir", type=Path, help="Manually authored quality-evaluation cases")
     parser.add_argument("--evaluate-saved", type=Path, help="Evaluate a saved comparison JSON without models or tools")
-    parser.add_argument('--reassess-saved', type=Path, help='Regenerate final assessments using saved per-run evidence; no verification tools')
+    parser.add_argument('--no-open', action='store_true', help='Save results without opening a browser')
     args = parser.parse_args()
-    if args.reassess_saved:
-        if args.evaluate_saved or args.inputs or args.input_dir or args.force:
-            parser.error('Evidence replay takes a source comparison, optional models and a new output folder')
-        try:
-            reassess_comparison(args.reassess_saved, args.output, models=args.models,
-                ground_truth_dir=args.ground_truth_dir, max_seconds=args.max_seconds,
-                max_total_seconds=args.max_total_seconds)
-        except (OSError, ValueError, KeyError) as error:
-            parser.error(str(error))
-        print(f"Open {args.output / 'comparison.html'}")
-        return
     if args.evaluate_saved:
-        if not args.ground_truth_dir:
-            parser.error("--evaluate-saved requires --ground-truth-dir")
-        if args.models or args.inputs or args.input_dir or args.force:
+        if args.models or args.inputs or args.input_dir or args.force or args.configurations != ['full_agent']:
             parser.error("Saved-only evaluation does not accept model-run options")
         try:
-            evaluate_saved(args.evaluate_saved, args.ground_truth_dir, args.output)
+            evaluate_saved(args.evaluate_saved, args.output)
         except (OSError, ValueError, KeyError) as error:
             parser.error(str(error))
-        print(f"Open {args.output / 'comparison.html'}")
+        open_results(args.output, args.no_open)
         return
     if not args.models or not (args.inputs or args.input_dir):
-        parser.error("Supply --models and either --inputs or --input-dir for model runs")
-    try:
-        truths = load_ground_truth(args.ground_truth_dir) if args.ground_truth_dir else None
-    except (OSError, ValueError) as error:
-        parser.error(str(error))
+        parser.error("Supply --models and --inputs, --input-dir for model runs")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    if args.max_seconds <= 0 or args.max_total_seconds <= 0:
+    if len(set(args.configurations)) != len(args.configurations):
+        parser.error('Choose each configuration once')
+    if args.max_seconds <= 0 or args.max_total_seconds <= 0 or args.warmup_seconds <= 0:
         parser.error("Time limits must be positive")
     batch_started = time.perf_counter()
     seen_models = []
@@ -368,13 +328,18 @@ def main():
     pending_models = []
     for model in args.models:
         for repetition in range(1, args.repeats + 1):
-            for case in cases:
-                saved = None
-                if not args.force:
-                    saved = find_saved_run(previous, case, model, repetition, args.output)
-                plan.append({"case": case, "model": model, "repetition": repetition, "saved": saved})
-                if saved is None and model not in pending_models:
-                    pending_models.append(model)
+            for case_index, case in enumerate(cases):
+                configurations = list(args.configurations)
+                if (case_index + repetition - 1) % 2:
+                    configurations.reverse()
+                for configuration in configurations:
+                    saved = None
+                    if not args.force:
+                        saved = find_saved_run(previous, case, model, repetition, args.output, configuration)
+                    plan.append({"case": case, "model": model, "repetition": repetition,
+                                 "configuration": configuration, "saved": saved})
+                    if saved is None and model not in pending_models:
+                        pending_models.append(model)
 
     if pending_models:
         try:
@@ -396,39 +361,77 @@ def main():
         backup.write_text(manifest_path.read_text(encoding="utf-8"), encoding="utf-8")
 
     experiment = {
-        "models": args.models, "repeats": args.repeats, "mode": "live_or_saved",
+        "models": args.models, "repeats": args.repeats, "mode": "posting_assessment", "policy_version": POLICY_VERSION,
+        'configurations': args.configurations,
+        'configuration_order': 'Paired per case; starting configuration alternates across cases and repeats',
         "note": "Only supplied postings are included. Saved results retain their original timings; they are not fresh speed measurements. Use --force for fresh evidence, changed prompts/settings or a new timing experiment. Loading and network conditions affect live timings. No real-posting authenticity labels.",
         "cases": cases, "runs": [],
         "limits": {"assessment_seconds": args.max_seconds, "batch_seconds": args.max_total_seconds},
+        'warmup_requested': True,
+        'warmup_seconds': args.warmup_seconds,
+        'warmups': deepcopy(previous.get('warmups', [])),
     }
+    warmed_models = {}
     index = 0
     for planned_run in plan:
         index += 1
         case = planned_run["case"]
         model = planned_run["model"]
         repetition = planned_run["repetition"]
+        configuration = planned_run['configuration']
         saved = planned_run["saved"]
         if saved is not None:
             print(f"Skipping {model}: {case['name']} ({repetition}) — saved result", flush=True)
             row = saved
         else:
             remaining = args.max_total_seconds - (time.perf_counter() - batch_started)
-            if remaining < args.max_seconds:
+            if model not in warmed_models and remaining >= args.max_seconds + args.warmup_seconds:
+                print('Warming up ' + model + ' (unscored setup)', flush=True)
+                setup = run_warmup(model, args.warmup_seconds)
+                experiment['warmups'].append(setup)
+                warmed_models[model] = len(experiment['warmups']) - 1
+                save_experiment(experiment, args.output)
+                print('  Warm-up ' + setup['status'] + ' in ' + str(setup['seconds']) + 's', flush=True)
+                remaining = args.max_total_seconds - (time.perf_counter() - batch_started)
+            warmup_index = warmed_models.get(model)
+            setup_ok = warmup_index is not None and experiment['warmups'][warmup_index]['status'] == 'completed'
+            if remaining < args.max_seconds or not setup_ok:
                 row = {"case": case["name"], "source": case["source"], "kind": case["kind"],
                        "model": model, "repetition": repetition, "status": "not_run", "reused": False,
                        "seconds": None, "model_seconds": None, "model_calls": [],
                        "error": "Insufficient batch time for the full assessment allowance; this case was not started"}
-                print(f"Not started: {model}: {case['name']} (full assessment allowance would exceed batch limit)", flush=True)
+                if not setup_ok:
+                    row['error'] = 'Required warm-up failed or insufficient batch time remains for the full assessment allowance plus warm-up'
+                print(f"Not started: {model}: {case['name']} ({row['error']})", flush=True)
             else:
-                print(f"Running {model}: {case['name']} ({repetition})", flush=True)
-                row = run_case(case, model, repetition, args.output, index, max_seconds=args.max_seconds)
+                print(f"Running {model} [{configuration}]: {case['name']} ({repetition})", flush=True)
+                options = {} if configuration == 'full_agent' else {'configuration': configuration}
+                row = run_case(case, model, repetition, args.output, index, max_seconds=args.max_seconds, **options)
+                row['warmup_status'] = 'completed'
+                row['warmup_index'] = warmup_index
                 print(f"  {row['status']} in {row['seconds']}s", flush=True)
+        row['configuration'] = configuration
+        if args.configurations != ['full_agent']:
+            row['comparison_group'] = model + ' | ' + configuration.replace('_', ' ').title()
+        else:
+            row.pop('comparison_group', None)
         experiment["runs"].append(row)
-        if truths is not None:
-            experiment = attach_quality(experiment, args.output, truths)
         save_experiment(experiment, args.output)
-    print(f"Open {args.output / 'comparison.html'}", flush=True)
+    open_results(args.output, args.no_open)
+
+
+def run_cli():
+    """Share the pipeline's repaired-runtime startup for direct comparisons."""
+    from run_pipeline import start_demo_runtime, stop_demo_runtime
+    runtime = None
+    try:
+        if '--help' not in sys.argv and '-h' not in sys.argv and '--evaluate-saved' not in sys.argv:
+            runtime = start_demo_runtime()
+        main()
+    finally:
+        if runtime is not None:
+            stop_demo_runtime(runtime)
 
 
 if __name__ == "__main__":
-    main()
+    run_cli()

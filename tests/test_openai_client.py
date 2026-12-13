@@ -19,7 +19,7 @@ class OpenAIAdapterTests(unittest.TestCase):
         sdk = Mock()
         sdk.responses.create.side_effect = [SimpleNamespace(
             output=[Item(type='reasoning', id='rs_test', encrypted_content='opaque'),
-                    Item(type='function_call', call_id='call_1', name='inspect_application_url', arguments='{}')],
+                    Item(type='function_call', call_id='call_1', name='check_employer_association', arguments='{}')],
             output_text='', status='completed', model='gpt-6.2-sol', id='resp_test',
             usage=SimpleNamespace(input_tokens=50, output_tokens=20)),
             SimpleNamespace(output=[], output_text='Done', status='completed',
@@ -27,7 +27,7 @@ class OpenAIAdapterTests(unittest.TestCase):
         client = OpenAIClient(client=sdk)
         messages = [{'role':'system','content':'Use evidence'}, {'role':'user','content':'Posting'}]
         first = client.chat(model='gpt-6.2-sol',messages=messages,options={'num_predict':1024,'temperature':0})
-        messages.extend([first.message, {'role':'tool','tool_name':'inspect_application_url','content':'{"http_status":200}'},
+        messages.extend([first.message, {'role':'tool','tool_name':'check_employer_association','content':'{"http_status":200}'},
                          {'role':'user','content':'Next round'}])
         client.chat(model='gpt-6.2-sol',messages=messages,options={'num_predict':1024})
         request = sdk.responses.create.call_args.kwargs
@@ -63,3 +63,25 @@ class OpenAIAdapterTests(unittest.TestCase):
         with self.assertRaises(ModelProviderError) as error:
             OpenAIClient(client=sdk).chat(model='gpt-6.2-sol',messages=[{'role':'user','content':'Test'}])
         self.assertNotIn('PRIVATE_OPENAI_TEST_KEY',str(error.exception))
+
+    def test_multiline_quote_enum_is_adapted_without_changing_source_schema(self):
+        from provider_clients import openai_schema
+        from jsonschema import validate, ValidationError
+        quote = 'Guaranteed base salary\nbased on placement milestones.'
+        schema = {'type': 'object', 'properties': {
+            'id': {'type': 'string', 'enum': ['role_compensation_conflict']},
+            'quote': {'type': 'string', 'enum': [quote]}},
+            'required': ['id', 'quote'], 'additionalProperties': False}
+        adapted = openai_schema(schema)
+        self.assertEqual(adapted['properties']['quote'], {'type': 'string'})
+        self.assertEqual(adapted['properties']['id']['enum'], ['role_compensation_conflict'])
+        self.assertEqual(schema['properties']['quote']['enum'], [quote])
+        with self.assertRaises(ValidationError):
+            validate({'id': 'role_compensation_conflict', 'quote': 'Invented'}, schema)
+        from quality_evaluation import finding_supported
+        report = {'evidence_sources': [{'id': 'content-1', 'type': 'quoted_content_observation',
+            'evidence': {'quote': quote, 'category': 'role_compensation', 'assessment': 'concern'}}]}
+        finding = {'id': 'role_compensation_conflict', 'quote': quote, 'evidence_ids': ['content-1']}
+        self.assertTrue(finding_supported(report, finding))
+        finding['quote'] = 'Invented salary claim'
+        self.assertFalse(finding_supported(report, finding))

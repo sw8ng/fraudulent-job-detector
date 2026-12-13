@@ -18,7 +18,7 @@ def read_report(path, model):
         report = json.loads(path.read_text(encoding="utf-8"))
         if report["investigation"]["model"] != model:
             return None
-        if report["assessment"]["risk_level"] not in ("low", "medium", "high", "insufficient evidence"):
+        if report["assessment"].get("prediction", report["assessment"].get("risk_level")) not in ("genuine", "fraudulent", "low", "medium", "high", "insufficient evidence", None):
             return None
         if not isinstance(report["assessment"]["summary"], str):
             return None

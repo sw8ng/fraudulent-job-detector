@@ -25,8 +25,8 @@ class ModelSelectionTests(unittest.TestCase):
 
     def test_selected_model_reaches_content_and_final_calls(self):
         client = Mock()
-        client.chat.side_effect = [response({"observations": [], "claims_to_verify": [], "limitations": []}),
-                                   response({"risk_level": "insufficient evidence", "explanation": "Limited evidence."})]
+        client.chat.side_effect = [response({"prediction": "genuine", "rationale": "Posting content is coherent without explicit fraud indicators.", "observations": [], "claims_to_verify": [], "limitations": []}),
+                                   response({"prediction": "genuine", "explanation": "Limited evidence."})]
         report = assess_job({"description": "An ordinary posting."}, model="llama3.1:8b", client=client, include_trace=True)
         self.assertTrue(all(call.kwargs["model"] == "llama3.1:8b" for call in client.chat.call_args_list))
         self.assertEqual(report["investigation"]["model"], "llama3.1:8b")
@@ -34,15 +34,18 @@ class ModelSelectionTests(unittest.TestCase):
 
     def test_extraction_passes_all_use_selected_model(self):
         def fields(text, prompt, schema, *, model):
-            return {key: [] if prop["type"] == "array" else None for key, prop in schema["properties"].items()}
+            result = {key: [] if prop["type"] == "array" else None for key, prop in schema["properties"].items()}
+            if 'recruitment_type' in result:
+                result['recruitment_type'] = 'unknown'
+            return result
         with patch("extract_job._extract_fields", side_effect=fields) as extract:
             extract_job("Posting text", model="llama3.1:8b")
-        self.assertEqual(extract.call_count, 3)
+        self.assertEqual(extract.call_count, 4)
         self.assertTrue(all(c.kwargs["model"] == "llama3.1:8b" for c in extract.call_args_list))
 
     def test_raw_content_is_preserved_before_rule_corrections(self):
         client = Mock()
-        client.chat.return_value = response({"observations": [{"category": "sensitive_data",
+        client.chat.return_value = response({"prediction": "genuine", "rationale": "Posting content is coherent without explicit fraud indicators.", "observations": [{"category": "sensitive_data",
             "quote": "Never send your bank password.", "interpretation": "Risky", "assessment": "concern"}],
             "claims_to_verify": [], "limitations": []})
         result = analyze_content({"description": "Never send your bank password."}, model="llama3.1:8b", client=client)

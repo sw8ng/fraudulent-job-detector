@@ -9,11 +9,13 @@ from pathlib import Path
 
 from assessment_report import build_report
 from saved_results import posting_fingerprint
+from posting_policy import POLICY_VERSION
 
 
 def partial_report(job, model, progress, elapsed, status, reason):
     """A stopped workflow has no completed model verdict; report its actual limits."""
     progress.setdefault("model", model)
+    progress.setdefault("policy_version", POLICY_VERSION)
     progress.setdefault("input_fingerprint", posting_fingerprint(job))
     progress.setdefault("tool_calls", [])
     progress.setdefault("content_analysis", {})
@@ -23,6 +25,11 @@ def partial_report(job, model, progress, elapsed, status, reason):
     performance["total_seconds"] = round(elapsed, 3)
     performance["timing_incomplete"] = True
     calls = performance.setdefault("model_calls", [])
+    for step in performance.get('steps', []):
+        if step.get('status') == 'running':
+            step['status'] = status
+            step['seconds'] = round(max(0, time.time() - step.get('started_at', time.time())), 3)
+            step['timing_incomplete'] = True
     for call in calls:
         if call.get("status") == "running":
             call["status"] = status
@@ -30,16 +37,20 @@ def partial_report(job, model, progress, elapsed, status, reason):
             call["timing_incomplete"] = True
     progress["summary_review"] = {"status": "partial_evidence_only", "reason": reason}
     message = reason + " Completed evidence is retained; the final model assessment did not finish. Unfinished checks and missing evidence do not establish fraud or legitimacy."
-    report = build_report(job, {"risk_level": "insufficient evidence", "explanation": message}, progress)
+    report = build_report(job, {"prediction": None, "explanation": message}, progress)
+    report["assessment"].pop("risk_level", None)
+    report["assessment"]["prediction"] = None
     report["execution_status"] = status
     report["stop_reason"] = reason
     return report
 
 
-def run_bounded_assessment(job, *, model, max_seconds=300, saved_investigation=None):
+def run_bounded_assessment(job, *, model, max_seconds=300, configuration='full_agent'):
     """Terminate only this worker on expiry, never the shared Ollama server."""
     if max_seconds <= 0:
         raise ValueError("max_seconds must be positive")
+    if configuration not in ('full_agent', 'content_only'):
+        raise ValueError('Choose full_agent or content_only')
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="job-assessment-") as folder:
         folder = Path(folder)
@@ -50,15 +61,7 @@ def run_bounded_assessment(job, *, model, max_seconds=300, saved_investigation=N
         command = [sys.executable, str(Path(__file__).with_name("assess_job.py")), str(input_file),
                    "--model", model, "--output", str(output_file), "--worker",
                    "--progress-file", str(progress_file)]
-        if saved_investigation is not None:
-            evidence_file = folder / 'evidence.json'
-            evidence_file.write_text(json.dumps(saved_investigation, ensure_ascii=False), encoding='utf-8')
-            seed = dict(saved_investigation)
-            seed['evidence_reuse'] = {'source_performance': seed.get('performance', {}),
-                                      'scope': 'Saved evidence; final generation only'}
-            seed['performance'] = {'model_calls': []}
-            progress_file.write_text(json.dumps(seed, ensure_ascii=False), encoding='utf-8')
-            command.extend(['--evidence-file', str(evidence_file)])
+        command.extend(['--configuration', configuration])
         status = "failed"
         reason = "Assessment worker stopped before completion."
         try:
@@ -79,4 +82,6 @@ def run_bounded_assessment(job, *, model, max_seconds=300, saved_investigation=N
                 progress = json.loads(progress_file.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 pass
-        return partial_report(job, model, progress, time.perf_counter() - started, status, reason)
+        progress['configuration'] = configuration
+        report = partial_report(job, model, progress, time.perf_counter() - started, status, reason)
+        return report

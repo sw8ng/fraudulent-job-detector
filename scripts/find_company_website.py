@@ -4,12 +4,15 @@ import argparse
 import json
 import re
 import unicodedata
+import subprocess
+import sys
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 
-from inspect_application_url import EXTRACT, domain_for
+from url_utils import EXTRACT, domain_for
 
 
 DIRECTORIES = {
@@ -28,6 +31,32 @@ def search_web(query):
              "description": row.get("body", "")} for row in results[:5]]
 
 
+def bounded_company_website(company, *, location=None, job_title=None, company_description=None, max_seconds=8):
+    """Bound the whole supporting search, including backend retries and contextual queries."""
+    if max_seconds <= 0:
+        raise ValueError('Company search time limit must be positive')
+    command = [sys.executable, str(Path(__file__).resolve()), company]
+    for option, value in (('--location', location), ('--job-title', job_title),
+                          ('--company-description', company_description)):
+        if isinstance(value, str) and value.strip():
+            command.extend([option, value])
+    unavailable = {'company': company, 'company_website': None, 'candidates': [],
+        'status': 'unavailable', 'assessment_impact': 'none', 'lookup_limit_seconds': max_seconds}
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', timeout=max_seconds)
+        if result.returncode:
+            return dict(unavailable, reason='Company search worker failed')
+        lookup = json.loads(result.stdout)
+        if not isinstance(lookup, dict):
+            raise ValueError('Search output must be an object')
+        lookup['lookup_limit_seconds'] = max_seconds
+        return lookup
+    except subprocess.TimeoutExpired:
+        return dict(unavailable, reason='Company search reached its total time limit')
+    except (OSError, ValueError):
+        return dict(unavailable, reason='Company search could not return a usable result')
+
+
 def normalize(name):
     text = unicodedata.normalize("NFKD", name.casefold())
     text = "".join(c for c in text if not unicodedata.combining(c))
@@ -43,6 +72,10 @@ def name_match_reasons(company, domain, title):
     reasons = []
     if name == normalize(EXTRACT(domain).domain):
         reasons.append("company_name_matches_domain")
+    # Dedicated careers domains can append jobs/careers to the full brand name.
+    # This admits a search candidate; it does not authenticate website ownership.
+    elif normalize(EXTRACT(domain).domain) in (name + 'jobs', name + 'careers'):
+        reasons.append('company_name_matches_careers_domain')
     # Brand names often appear at the END of a title, e.g. About Us | Acme.
     segments = re.split(r"\s*[|–—:]\s*|\s+-\s+", title)
     if any(name == normalize(segment) for segment in segments):

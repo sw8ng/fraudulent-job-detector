@@ -7,7 +7,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from inspect_application_url import domain_for, validate_public_url, REDIRECT_CODES
+from url_utils import domain_for, validate_public_url, REDIRECT_CODES
 
 
 def lookup_domain(client, domain, now):

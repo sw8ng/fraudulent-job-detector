@@ -3,7 +3,6 @@
 import json
 import re
 from html import unescape
-from datetime import datetime, timezone
 from urllib.parse import urlsplit, parse_qs
 
 from bs4 import BeautifulSoup
@@ -119,58 +118,3 @@ def job_text(job):
     description = BeautifulSoup(unescape(unescape(str(job.get('description') or ''))), 'html.parser').get_text(' ', strip=True)
     location = job.get('jobLocation') or job.get('location') or ''
     return '\n'.join([str(job.get('title') or ''), str(location), description]).strip()
-
-
-def page_details(page, posting=None):
-    """Distinguish closure, job text, shells, and unknown availability."""
-    posting = posting or {}
-    text = page.get('text') or ''
-    result = {'content_kind': 'unavailable', 'availability': 'unknown',
-              'availability_quote': '', 'job_match': False, 'title_match': False,
-              'location_match': False}
-    result['identifier_check'] = {'status': 'not_established', 'matched': [],
-                                 'observed_ids': [], 'affects_risk_when_missing': False}
-    if not page.get('extraction_success') or not text.strip():
-        return result
-    result['identifier_check'] = identifier_match(posting_identifiers(posting)['employer'],
-        page.get('final_url'), page.get('job_postings') or [], text)
-    result['content_kind'] = 'partial_text'
-    # Bound closure notices to clear page notices, not quoted scam warnings.
-    pattern = r'(?:this (?:job|posting|position) is no longer available|this (?:job|posting|position) (?:has expired|is closed)|applications (?:for this (?:role|position) )?are closed)'
-    notice = re.search(pattern, text, re.I)
-    if notice:
-        result.update(content_kind='closed_notice', availability='closed', availability_quote=notice.group())
-        return result
-    if len(text) < 1500 and re.search(r'enable javascript|javascript (?:is )?required|sign in to continue|log in to continue', text, re.I):
-        result['content_kind'] = 'javascript_shell' if 'javascript' in text.casefold() else 'login_shell'
-        return result
-    candidates = page.get('job_postings') or []
-    for item in candidates:
-        title_ok = title_matches(posting.get('job_title'), item.get('title'))
-        place_ok = location_matches(posting.get('location'), job_text(item))
-        if title_ok and place_ok and len(str(item.get('description') or '')) >= 80:
-            result.update(content_kind='job_description', job_match=True, title_match=True, location_match=True)
-            result['identifier_check'] = identifier_match(posting_identifiers(posting)['employer'],
-                page.get('final_url'), [item])
-            # A published endpoint observation establishes listing presence, not an open application.
-            expiry = item.get('validThrough')
-            if expiry:
-                try:
-                    date = datetime.fromisoformat(str(expiry).replace('Z', '+00:00'))
-                    if date.tzinfo is None:
-                        date = date.replace(tzinfo=timezone.utc)
-                    checked = page.get('checked_at')
-                    observed = datetime.fromisoformat(checked.replace('Z', '+00:00')) if checked else datetime.now(timezone.utc)
-                    if date < observed:
-                        result.update(availability='expired', availability_quote='validThrough: ' + str(expiry))
-                except (ValueError, TypeError):
-                    pass
-            return result
-    title = posting.get('job_title')
-    result['title_match'] = title_matches(title, page.get('page_title') or text[:400])
-    result['location_match'] = location_matches(posting.get('location'), text)
-    has_sections = bool(re.search(r'\bresponsibilities\b|\bqualifications\b|\bwhat you.ll do\b|\bwho we are\b|\brole overview\b|\babout (?:the|this) (?:job|role)\b', text, re.I))
-    # A title plus template/configuration text is insufficient for a job match.
-    if result['title_match'] and result['location_match'] and has_sections and len(text) >= 300:
-        result.update(content_kind='job_description', job_match=True)
-    return result

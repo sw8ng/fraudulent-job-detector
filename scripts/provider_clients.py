@@ -83,6 +83,12 @@ def openai_schema(schema):
         elif isinstance(node, dict):
             # Uniqueness is also checked by the common final-assessment validator.
             node.pop('uniqueItems', None)
+            # OpenAI rejects control characters inside strict string enums.
+            # The shared evidence validator still checks quotes against sources.
+            if node.get('type') == 'string' and any(
+                    isinstance(value, str) and any(ord(char) < 32 for char in value)
+                    for value in node.get('enum', [])):
+                node.pop('enum', None)
             if node.get('type') == 'object':
                 node['additionalProperties'] = False
                 node['required'] = list(node.get('properties', {}))

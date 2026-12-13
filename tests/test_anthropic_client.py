@@ -41,17 +41,17 @@ class AnthropicAdapterTests(unittest.TestCase):
         from provider_clients import AnthropicClient
         sdk = Mock()
         sdk.messages.create.side_effect = [reply([
-            SimpleNamespace(type='tool_use', id='tool_a', name='inspect_application_url', input={}),
+            SimpleNamespace(type='tool_use', id='tool_a', name='check_employer_association', input={}),
             SimpleNamespace(type='tool_use', id='tool_b', name='get_company_domain_info', input={})], 'tool_use'),
             reply([SimpleNamespace(type='text', text='No more checks.')])]
         adapter = AnthropicClient(client=sdk)
         messages = [{'role': 'system', 'content': 'Use evidence.'}, {'role': 'user', 'content': 'Posting'}]
-        tools = [{'type': 'function', 'function': {'name': 'inspect_application_url',
+        tools = [{'type': 'function', 'function': {'name': 'check_employer_association',
                  'description': 'Inspect stored URL', 'parameters': {'type': 'object', 'properties': {}, 'additionalProperties': False}}}]
         first = adapter.chat(model='claude-sonnet-5-5', messages=messages, tools=tools,
                              options={'num_predict': 1024, 'temperature': 0})
         messages += [first.message,
-            {'role': 'tool', 'tool_name': 'inspect_application_url', 'content': '{"http_status":200}'},
+            {'role': 'tool', 'tool_name': 'check_employer_association', 'content': '{"http_status":200}'},
             {'role': 'tool', 'tool_name': 'get_company_domain_info', 'content': '{"lookup_success":true}'},
             {'role': 'user', 'content': 'Next round'}]
         adapter.chat(model='claude-sonnet-5-5', messages=messages, tools=tools, options={'num_predict': 1024})

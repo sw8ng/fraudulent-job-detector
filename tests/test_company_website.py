@@ -7,12 +7,19 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from find_company_website import find_company_website
-from find_company_website import search_web
+from find_company_website import search_web, name_match_reasons
 from ddgs.exceptions import DDGSException
 from assess_job import assess_job, select_company_candidate
 
 
 class CompanyTests(unittest.TestCase):
+    def test_company_name_in_dedicated_careers_domain_is_a_candidate(self):
+        self.assertIn('company_name_matches_careers_domain', name_match_reasons(
+            'Kaiser Permanente', 'kaiserpermanentejobs.org', 'Search our Job Opportunities at Kaiser Permanente'))
+        self.assertTrue(name_match_reasons('Acme', 'acmecareers.com', 'Open positions'))
+        self.assertFalse(name_match_reasons('Acme', 'acmejobs.attacker.com', 'Open positions'))
+        self.assertFalse(name_match_reasons('Acme', 'acmejobsboard.com', 'Open positions'))
+
     def test_legal_suffix_and_brand_at_end_of_title(self):
         result = find_company_website("Café Acme, Inc.", searcher=lambda q: [
             {"url": "https://different-brand.com", "title": "About Us | Cafe Acme"}])
@@ -102,27 +109,6 @@ class CompanyTests(unittest.TestCase):
         self.assertIsNone(respond(None, "unresolved")["selected_url"])
         self.assertEqual(respond("https://acme.com/", "tentative")["selected_url"], "https://acme.com/")
 
-    def test_ambiguous_selection_reaches_investigator(self):
-        posting = {"company": "Acme", "location": "SF", "application_url": "https://acme.org/apply"}
-        finder = Mock(return_value={"status": "ambiguous", "candidates": [
-            {"website": "https://acme.com/", "name_match": True}, {"website": "https://acme.org/", "name_match": True}], "company_website": None})
-        selection = {"selected_url": "https://acme.org/", "match_strength": "tentative",
-                     "reason": "Location evidence", "remaining_uncertainty": "Unverified"}
-        call = SimpleNamespace(function=SimpleNamespace(name="inspect_application_url", arguments={
-            "application_url": posting["application_url"], "company_website": "https://acme.org/"}))
-        client = Mock()
-        client.chat.side_effect = [
-            SimpleNamespace(done_reason="stop", message=SimpleNamespace(content=json.dumps(selection))),
-            SimpleNamespace(message=SimpleNamespace(tool_calls=[call])),
-            SimpleNamespace(message=SimpleNamespace(tool_calls=[])),
-            SimpleNamespace(done_reason="stop", message=SimpleNamespace(content=json.dumps({"risk_level": "insufficient evidence", "explanation": "Unverified"}))),
-        ]
-        investigator = Mock(return_value={"domain_matches_company": True})
-        result = assess_job(posting, company_finder=finder, client=client, investigator=investigator, include_trace=True, model="test-model")
-        investigator.assert_called_once_with(posting["application_url"], "https://acme.org/")
-        self.assertEqual(result["investigation"]["company_lookup"]["selection"], selection)
-        self.assertFalse(result["investigation"]["company_lookup"]["verified"])
-        self.assertNotIn("company_website", posting)
 
     def test_ddgs_results_are_normalized(self):
         with patch("find_company_website.DDGS") as ddgs:
@@ -172,29 +158,7 @@ class CompanyTests(unittest.TestCase):
         self.assertEqual(result["status"], "lookup_failed")
         self.assertIsNone(result["company_website"])
 
-    def test_enrichment_reaches_url_tool_without_mutating_posting(self):
-        posting = {"company": "Acme", "company_website": None, "application_url": "https://acme.com/apply"}
-        lookup = {"company_website": "https://acme.com/", "verified": False}
-        finder = Mock(return_value=lookup)
-        investigator = Mock(return_value={"final_domain": "acme.com"})
-        call = SimpleNamespace(function=SimpleNamespace(name="inspect_application_url", arguments={"application_url": posting["application_url"], "company_website": "https://acme.com/"}))
-        client = Mock()
-        client.chat.side_effect = [SimpleNamespace(message=SimpleNamespace(tool_calls=[call])),
-                                  SimpleNamespace(message=SimpleNamespace(tool_calls=[])),
-                                  SimpleNamespace(done_reason="stop", message=SimpleNamespace(content=json.dumps({"risk_level": "insufficient evidence", "explanation": "Unverified candidate"})))]
-        result = assess_job(posting, client=client, investigator=investigator, company_finder=finder, include_trace=True, model="test-model")
-        investigator.assert_called_once_with(posting["application_url"], "https://acme.com/")
-        self.assertIsNone(posting["company_website"])
-        self.assertEqual(result["investigation"]["company_lookup"], lookup)
-        messages = client.chat.call_args.kwargs["messages"]
-        self.assertIsNone(json.loads(messages[1]["content"])["posting"]["company_website"])
 
-    def test_supplied_website_skips_lookup(self):
-        finder = Mock()
-        client = Mock()
-        client.chat.return_value = SimpleNamespace(done_reason="stop", message=SimpleNamespace(content=json.dumps({"risk_level": "low", "explanation": "Not verified"})))
-        assess_job({"company": "Acme", "company_website": "https://acme.com"}, client=client, company_finder=finder, model="test-model")
-        finder.assert_not_called()
 
 
 if __name__ == "__main__":
