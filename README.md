@@ -18,6 +18,8 @@ Qwen and Llama run locally through Ollama. Claude and GPT adapters are also
 available. The comparison dashboard records predictions, tool calls, runtime,
 token usage and available API cost estimates.
 
+[Final report](<docs/wang CSC 699 Final Report.pdf>)
+
 ## AI assistance disclosure
 
 I use AI tools to help realize my project ideas. I review AI-assisted contributions
@@ -31,6 +33,7 @@ Start Ollama and run these commands from the project folder:
 ```powershell
 python -m pip install -r requirements.txt
 ollama pull qwen3.5:9b
+ollama pull llama3.1:8b
 ```
 
 Use `--model` or `--models` to select installed local models. API models require
@@ -54,44 +57,37 @@ filenames with `F_`.
 
 ## Run
 
-Place saved postings in `data/input` and run the complete workflow:
+Save one or more postings in `data/input`, then run:
 
 ```powershell
-python scripts/run_pipeline.py --models qwen3.5:9b --max-total-seconds 6000
+python scripts/run_pipeline.py --models qwen3.5:9b --max-seconds 300 --max-total-seconds 30000
 ```
 
-The dashboard opens when the run finishes. Matching prepared data and assessments
-are reused. Add `--force` for fresh assessments or `--force-extraction` to refresh
-extracted inputs. Changed source files must be re-extracted before assessment.
-Use `--no-open` to suppress the browser.
+The command processes all available inputs, saves assessments, and opens the
+comparison dashboard. Use any number of postings. Replace or extend `--models`
+with installed Ollama tags or supported cloud model IDs. Cloud models require
+API credentials and credits. Use `--extract-model qwen3.5:9b` to keep extraction
+local when assessing with cloud models.
 
-## Six-posting demo
+Matching extractions and assessments are reused. Add `--force` for fresh
+assessments or `--force-extraction` to refresh extracted inputs. Changed source
+files must be re-extracted. Use `--no-open` to suppress the browser. Increase
+`--max-total-seconds` for larger batches.
+
+To compare tools-enabled and content-only assessments using the saved extractions:
 
 ```powershell
-python scripts/run_pipeline.py --models qwen3.5:9b --demo
+python scripts/compare_models.py --models qwen3.5:9b --input-dir data/output --configurations full_agent content_only --output local/evaluation/comparison --max-seconds 300 --max-total-seconds 30000
 ```
 
-The demo selects the first three `F_` and three `L_` sources in alphabetical order.
-Results are saved under `local/evaluation/professor-demo`. Add `--force` for a live
-assessment run. The selected model also performs extraction unless `--extract-model`
-is supplied.
-
-## Compare tool configurations
-
-Run the same extracted postings with content-only and full-agent configurations:
-
-```powershell
-python scripts/compare_models.py --models qwen3.5:9b --input-dir data/output --configurations content_only full_agent --output local/evaluation/tool-comparison --max-seconds 180 --max-total-seconds 12000 --force
-```
-
-Content-only skips company discovery and verification tools. Both configurations
-use the same content-analysis and final-assessment prompts and settings. The
-dashboard groups their results separately and retains the detailed timing chart.
+Model selection works the same way in both commands. `content_only` disables
+verification tools while retaining the shared analysis and final-assessment prompts.
+Inputs and saved experiment results are not included in the repository.
 
 ## Evaluation
 
 The `L_` and `F_` filename prefixes supply genuine and fraudulent reference labels.
-Labels and filenames stay outside model input. The CSV remains a personal reference.
+Labels and filenames stay outside model input. Reference CSV files are not used by the evaluator.
 The dashboard reports accuracy, precision, recall, F1 and confusion-matrix counts.
 Fraudulent is the positive class. Execution failures remain in overall accuracy.
 
