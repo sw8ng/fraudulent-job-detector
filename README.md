@@ -11,7 +11,8 @@ The agent can request company website discovery, domain registration and matchin
 vacancies on employer careers pages. The selected model can prioritize careers
 links, choose targeted searches and pages based on prior results, and compare
 retrieved job descriptions using validated source quotes.
-Tool execution has time limits.
+Tool execution uses stored posting values and has time limits.
+Model context omits appended PDF link lists while retaining the original saved evidence.
 
 Qwen and Llama run locally through Ollama. Claude and GPT adapters are also
 available. The comparison dashboard records predictions, tool calls, runtime,
@@ -37,10 +38,14 @@ the credentials described in `.env.example`.
 
 ## Prepare inputs
 
-Open the individual job posting in your browser and expand the full description
-using “Show more” if needed. Choose **Print → Save as PDF** and save it in
-`data/input`. Check that the PDF includes the full job description and that its
-text can be selected and copied. Scanned or image-only PDFs require OCR before use.
+1. Search for jobs on LinkedIn, Indeed, or ZipRecruiter and select a posting
+   from the search results to open its details.
+2. On the posting, select **Share**, then **Copy link** to copy its direct link.
+   Paste that copied link into a new browser tab and open it.
+3. Expand the full job description using "Show more" if needed.
+4. Choose **Print > Save as PDF** and save the file in `data/input`.
+5. Open the PDF and check that the full description is included and its text can
+   be selected and copied. Scanned or image-only PDFs require OCR before use.
 
 Saved HTML files can also be placed in `data/input`, but some job boards omit
 parts of the description from saved HTML. Check the saved file before running.
@@ -57,7 +62,8 @@ python scripts/run_pipeline.py --models qwen3.5:9b --max-total-seconds 6000
 
 The dashboard opens when the run finishes. Matching prepared data and assessments
 are reused. Add `--force` for fresh assessments or `--force-extraction` to refresh
-extracted inputs. Use `--no-open` to suppress the browser.
+extracted inputs. Changed source files must be re-extracted before assessment.
+Use `--no-open` to suppress the browser.
 
 ## Six-posting demo
 

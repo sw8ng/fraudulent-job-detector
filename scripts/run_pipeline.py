@@ -110,11 +110,13 @@ def start_demo_runtime():
     programs = Path.home() / 'AppData/Local/Programs'
     repaired = programs / 'Ollama-Repaired/ollama.exe'
     backend = programs / 'Ollama/lib/ollama/llama-server.exe'
-    if os.name != 'nt' or os.environ.get('OLLAMA_HOST') or backend.is_file() or not repaired.is_file():
+    if os.name != 'nt' or os.environ.get('OLLAMA_HOST') or backend.is_file():
         return None
     portable = PROJECT / 'local/runtime/ollama/ollama.exe'
     if portable.is_file() and (portable.parent / 'lib/ollama/llama-server.exe').is_file():
         repaired = portable
+    elif not repaired.is_file():
+        return None
     elif not (repaired.parent / 'lib/ollama/llama-server.exe').is_file():
         raise RuntimeError('The local Ollama runner files are missing; restore the portable runtime or reinstall Ollama.')
     with socket.socket() as connection:

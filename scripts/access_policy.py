@@ -2,15 +2,7 @@
 
 from urllib.parse import urlsplit, urljoin
 from urllib.robotparser import RobotFileParser
-
-
-
-
-
-
-def validate_public_url(url):
-    from url_utils import validate_public_url as validate
-    validate(url)
+from url_utils import validate_public_url
 
 
 def require_crawl_access(client, url, cache):

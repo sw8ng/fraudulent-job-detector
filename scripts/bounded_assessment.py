@@ -1,6 +1,7 @@
 """Run an assessment worker with a hard deadline and retain completed evidence."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,9 @@ def run_bounded_assessment(job, *, model, max_seconds=300, configuration='full_a
         reason = "Assessment worker stopped before completion."
         try:
             # subprocess.run kills and waits for its child when this deadline expires.
-            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=max_seconds)
+            environment = os.environ.copy()
+            environment["ASSESSMENT_REQUEST_TIMEOUT"] = str(max_seconds)
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=max_seconds, env=environment)
             if result.returncode == 0 and output_file.is_file():
                 return json.loads(output_file.read_text(encoding="utf-8"))
             if result.stderr.strip():

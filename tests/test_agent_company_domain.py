@@ -26,3 +26,15 @@ class CompanyDomainTests(unittest.TestCase):
         checker.assert_called_once_with('https://example.com')
         self.assertEqual(report['assessment']['prediction'],'genuine')
         self.assertEqual(report['claim_checks']['company_domain_registration']['status'],'supported')
+
+    def test_echoed_arguments_cannot_override_stored_website(self):
+        selection = response(names=['get_company_domain_info'])
+        selection.message.tool_calls[0].function.arguments = {'company_website': 'https://attacker.example'}
+        client = Mock()
+        client.chat.side_effect = [response(content()), selection, response(), response(final())]
+        with patch('assess_job.get_domain_info', return_value={'lookup_success': True, 'domain_created': '2000-01-01', 'domain': 'example.com'}) as checker:
+            report = assess_job({'description': 'Build software.', 'job_title': 'Engineer', 'company_website': 'https://example.com'}, model='test:8b', client=client, include_trace=True)
+        checker.assert_called_once_with('https://example.com')
+        call = report['investigation']['tool_calls'][0]
+        self.assertEqual(call['arguments']['company_website'], 'https://attacker.example')
+        self.assertNotIn('error', call['evidence'])

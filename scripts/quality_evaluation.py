@@ -86,10 +86,6 @@ def classification_metrics(runs):
     return scores
 
 
-
-
-
-
 def attach_classification(experiment, folder):
     """Attach source-label comparisons after inference; never label model input."""
     experiment.pop('ground_truth_csv', None)
@@ -105,9 +101,8 @@ def attach_classification(experiment, folder):
             if len(matches) != 1:
                 continue
             case = matches[0]
-        fallback, fallback_source = reference_label_details(case['job'], case['source'])
-        expected = fallback
-        label_source = fallback_source
+        expected = case['reference_label']
+        label_source = case['label_source']
         prediction = row.get('risk') if row.get('status') == 'completed' and row.get('risk') in ('genuine', 'fraudulent') else None
         if expected is None:
             row['classification'] = {'expected': None, 'prediction': prediction, 'correct': None}

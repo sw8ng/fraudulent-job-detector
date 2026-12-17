@@ -4,9 +4,6 @@ from job_evidence import posting_identifiers
 from posting_policy import reference_label
 
 
-
-
-
 def build_report(job, assessment, investigation):
     sources = []
     findings = {"suspicious": [], "supporting": []}

@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-POLICY_VERSION = 'content-binary-v13'
+POLICY_VERSION = 'content-binary-v15'
 CONTENT_FIELDS = ('company', 'company_website', 'job_title', 'location', 'description',
     'company_description', 'raw_salary', 'qualifications', 'education_requirements',
     'experience_requirements', 'employment_type', 'benefits', 'responsibilities',
@@ -12,7 +12,22 @@ CONTENT_FIELDS = ('company', 'company_website', 'job_title', 'location', 'descri
 
 
 def model_posting(job):
-    return {key: job[key] for key in CONTENT_FIELDS if key in job}
+    posting = {key: job[key] for key in CONTENT_FIELDS if key in job}
+    text = posting.get('raw_posting_text')
+    if isinstance(text, str):
+        lines = []
+        embedded_links = False
+        for line in text.splitlines():
+            if line.startswith('Embedded PDF links (page destinations; labels may be unavailable):'):
+                embedded_links = True
+                continue
+            if embedded_links and line.startswith(('http://', 'https://', 'mailto:', 'tel:')):
+                continue
+            if line.strip():
+                embedded_links = False
+            lines.append(line)
+        posting['raw_posting_text'] = '\n'.join(lines)
+    return posting
 
 
 def employer_target(job):

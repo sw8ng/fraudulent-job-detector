@@ -12,8 +12,6 @@ from ollama import Client, ResponseError
 from prepare_jobs import prepare_job
 
 
-
-
 JOB_SCHEMA = {
     "type": "object",
     "properties": {
@@ -336,7 +334,10 @@ if __name__ == "__main__":
                 output_name = input_path.stem
             output_path = output_dir / f"{output_name}.json"
             if output_path.is_file() and not args.force:
-                print(f"Skipping {input_path.name}: output already exists.", flush=True)
+                saved = json.loads(output_path.read_text(encoding="utf-8"))
+                if saved.get("raw_posting_text") != prepare_job(input_path):
+                    raise ValueError("Source changed since extraction. Refresh this file with --inputs and --force before assessment.")
+                print(f"Skipping {input_path.name}: saved extraction matches source.", flush=True)
                 continue
 
             # 1. Read the saved HTML or PDF and prepare its text in memory.

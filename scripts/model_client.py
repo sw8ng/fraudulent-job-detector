@@ -18,6 +18,7 @@ def provider_for_model(model):
 
 
 def create_model_client(model, *, timeout=300):
+    timeout = float(os.environ.get("ASSESSMENT_REQUEST_TIMEOUT", timeout))
     provider = provider_for_model(model)
     if provider == 'anthropic':
         from provider_clients import AnthropicClient

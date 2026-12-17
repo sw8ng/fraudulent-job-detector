@@ -23,7 +23,6 @@ from url_utils import domain_for
 from posting_policy import POLICY_VERSION, model_posting, employer_target
 
 
-
 def compact_model_messages(messages):
     """Shorten long URL queries in model context; execution retains original values."""
     def shorten(match):
@@ -233,8 +232,6 @@ def final_assessment(job, investigation, *, model, client):
     return assessment
 
 
-
-
 def select_company_candidate(job, lookup, client, *, model):
     """Choose only among retrieved candidates, allowing an unresolved result."""
     candidates = []
@@ -377,8 +374,10 @@ def assess_job(job, *, model, client=None, company_finder=None, include_trace=Fa
         for call in calls:
             name, arguments = call.function.name, dict(call.function.arguments)
             tool_started = time.perf_counter()
-            if name not in available or name in executed or arguments:
-                result = {'error': 'Only remaining company tools with empty arguments are permitted'}
+            # Arguments never control execution: every tool uses the stored posting.
+            # Some providers echo parameters despite the empty tool schema.
+            if name not in available or name in executed:
+                result = {'error': 'Only remaining company tools are permitted'}
             else:
                 executed.add(name)
                 try:

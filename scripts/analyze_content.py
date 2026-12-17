@@ -40,7 +40,7 @@ CONTENT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
         "prediction": {"type": "string", "enum": ["genuine", "fraudulent"]},
-        "rationale": {"type": "string", "minLength": 1},
+        "rationale": {"type": "string", "minLength": 1, "maxLength": 600},
         "observations": {"type": "array", "maxItems": 6, "items": {
             "type": "object", "additionalProperties": False,
             "properties": {
@@ -56,7 +56,7 @@ CONTENT_SCHEMA = {
                            "suggested_check": {"type": "string", "enum": ["employer_association", "company_domain"]}},
             "required": ["claim", "quote", "suggested_check"],
         }},
-        "limitations": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+        "limitations": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 240}},
     }, "required": ["prediction", "rationale", "observations", "claims_to_verify", "limitations"],
 }
 
@@ -147,7 +147,9 @@ def analyze_content(job, *, model, client=None):
             "Use [] when there are no relevant observations. Extract employer, recruiter, or "
             "application claims worth checking with exact quotes; these remain unverified. "
             "Do not perform searches or invent URLs. "
-            "Describe ambiguity and missing context in limitations. Return JSON.")},
+            "Keep the rationale to two sentences and each limitation to one short sentence. "
+            "Do not repeat limitations or question a clearly stated salary merely because its calculation is unexplained. "
+            "Describe only relevant ambiguity in limitations; use [] when none matters. Return JSON.")},
             {"role": "user", "content": json.dumps({"source_text":
                 "Salary: $150,000 per year. Health insurance and flexible schedule. Bachelor's degree required."})},
             {"role": "assistant", "content": json.dumps({"prediction": "genuine", "rationale": "Ordinary compensation and qualifications without concrete fraud indicators.", "observations": [],

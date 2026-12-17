@@ -154,7 +154,7 @@ pre{font:12px 'IBM Plex Mono',monospace;white-space:pre-wrap;overflow-wrap:anywh
 <label id="configuration-filter" hidden>Configuration <select id="configuration"><option value="">All configurations</option></select></label>
 <label>Case <select id="case"><option value="">All cases</option></select></label>
 <p id="overview"></p>
-<section id="warmup-section" hidden><h2>Benchmark Warm-up</h2><table><thead><tr><th>Model</th><th>Status</th><th>Setup Seconds</th><th>Recorded Model Loading</th><th>Input Tokens</th><th>Output Tokens</th><th>Estimated Setup Cost (USD)</th></tr></thead><tbody id="warmups"></tbody></table></section>
+<section id="warmup-section" hidden><h2>Benchmark Warm-up</h2><table><thead><tr><th>Model</th><th>Status</th><th>Total Setup Seconds</th><th>Recorded Model Loading</th><th>Input Tokens</th><th>Output Tokens</th><th>Estimated Setup Cost (USD)</th></tr></thead><tbody id="warmups"></tbody></table></section>
 <section><h2>Efficiency Summary</h2><table><thead><tr><th>Model</th><th>Completed / Attempted</th><th>Mean Completed Runtime</th><th>Recorded Input Tokens</th><th>Recorded Output Tokens</th><th>Estimated API Cost (USD)</th></tr></thead><tbody id="efficiency"></tbody></table></section>
 <section id="classification-section" hidden><h2>Classification Quality</h2><table><thead><tr><th>Model</th><th>Scored / Planned</th><th>Precision</th><th>Recall</th><th>F1</th><th>Accuracy</th><th>TP</th><th>FP</th><th>TN</th><th>FN</th></tr></thead><tbody id="classification"></tbody></table></section>
 <section><h2>__TIMING_TITLE__</h2><div id="timing-legend" class="legend"></div><div id="bars"></div></section>
@@ -385,14 +385,19 @@ function drawSummaries(selected) {
     const selectedModels = new Set(selected.map(run => run.model));
     const setups = (experiment.warmups || []).filter(setup => selectedModels.has(setup.model));
     document.getElementById('warmup-section').hidden = setups.length === 0;
-    for (const setup of setups) {
-        const calls = setup.model_calls || [];
+    for (const model of new Set(setups.map(setup => setup.model))) {
+        const modelSetups = setups.filter(setup => setup.model === model);
+        const calls = modelSetups.flatMap(setup => setup.model_calls || []);
+        const completed = modelSetups.filter(setup => setup.status === 'completed').length;
+        const status = completed + '/' + modelSetups.length + ' completed';
+        const seconds = modelSetups.every(setup => Number.isFinite(setup.seconds)) ?
+            modelSetups.reduce((sum, setup) => sum + setup.seconds, 0).toFixed(3) : 'N/A';
         function setupSum(field, divisor = 1) {
             return calls.length && calls.every(call => Number.isFinite(call[field])) ?
                 calls.reduce((sum, call) => sum + call[field], 0) / divisor : 'N/A';
         }
         const row = addElement('tr', undefined, setupTable);
-        for (const value of [setup.model, setup.status, setup.seconds, setupSum('load_duration', 1e9),
+        for (const value of [model, status, seconds, setupSum('load_duration', 1e9),
             setupSum('prompt_eval_count'), setupSum('eval_count'), setupSum('estimated_api_cost_usd')]) {
             addElement('td', String(value), row);
         }

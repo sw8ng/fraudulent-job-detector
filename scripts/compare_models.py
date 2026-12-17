@@ -251,8 +251,6 @@ def evaluate_saved(comparison, output):
     return evaluated
 
 
-
-
 def open_results(folder, no_open=False):
     """Open the finished dashboard once, including runs using saved results."""
     visual = Path(folder) / 'comparison.html'
